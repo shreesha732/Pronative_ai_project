@@ -1,0 +1,45 @@
+name: Day 1 CI Check
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build .NET Backend (if present)
+        run: |
+          if [ -d "backend" ]; then
+            dotnet restore backend
+            dotnet build backend --no-restore --configuration Release
+          else
+            echo "backend/ not created yet - skipping"
+          fi
+
+      - name: Build React Frontend (if present)
+        run: |
+          if [ -d "frontend" ]; then
+            cd frontend
+            npm ci
+            npm run build
+          else
+            echo "frontend/ not created yet - skipping"
+          fi
+
