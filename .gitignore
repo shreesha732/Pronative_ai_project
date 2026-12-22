@@ -1,0 +1,23 @@
+# Secrets & local environment files (NEVER commit these)
+.env
+.env.local
+.env.*.local
+appsettings.Development.json
+
+# .NET / C# build outputs
+bin/
+obj/
+*.user
+*.suo
+.vs/
+
+# Node.js / React build outputs
+node_modules/
+dist/
+build/
+npm-debug.log*
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+
