@@ -1,0 +1,9 @@
+bin/
+obj/
+.vs/
+.env
+.env.*
+appsettings.Development.json
+Dockerfile
+.dockerignore
+
