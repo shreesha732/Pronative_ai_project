@@ -1,7 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Text.Json;
-using Azure.AI.Projects;
+using Azure.AI.OpenAI;
 using Azure.Identity;
 using Microsoft.Extensions.AI;
 using OpenTelemetry;
@@ -38,18 +38,35 @@ else
 
 using TracerProvider tracerProvider = tracerBuilder.Build();
 
-Console.WriteLine("=== PRONATIVE AI — Day 3 & 4: Agent + OpenTelemetry ===\n");
+Console.WriteLine("=== PRONATIVE AI — Day 3 & 4: Live Foundry Agent + OpenTelemetry ===\n");
 
-// 2. Register local C# tool using Microsoft.Extensions.AI
-AIFunction getOrderStatusTool = AIFunctionFactory.Create(OrderTools.GetOrderStatus);
+// 2. Wrap local C# tool with an OpenTelemetry child span
+AIFunction getOrderStatusTool = AIFunctionFactory.Create(
+    ([Description("The order identifier, such as ORD-101 or ORD-102.")] string orderId) =>
+    {
+        using Activity? toolSpan = activitySource.StartActivity("Tool.GetOrderStatus");
+        toolSpan?.SetTag("openinference.span.kind", "TOOL");
+        toolSpan?.SetTag("tool.name", "GetOrderStatus");
+        toolSpan?.SetTag("input.value", orderId);
+
+        string result = OrderTools.GetOrderStatus(orderId);
+        toolSpan?.SetTag("output.value", result);
+        Console.WriteLine($"[C# Tool Executed] GetOrderStatus(\"{orderId}\") -> {result}");
+        return result;
+    },
+    name: "GetOrderStatus",
+    description: "Looks up the current shipping status and ETA for a customer order ID (for example, ORD-102)."
+);
+
 string? projectEndpoint = Environment.GetEnvironmentVariable("AZURE_AI_PROJECT_ENDPOINT");
-string modelDeployment = Environment.GetEnvironmentVariable("AZURE_AI_MODEL_DEPLOYMENT") ?? "gpt-4o-mini";
+string modelDeployment = Environment.GetEnvironmentVariable("AZURE_AI_MODEL_DEPLOYMENT") ?? "gpt-4.1-mini";
 
 string userPrompt = args.Length > 0
     ? string.Join(" ", args)
-    : "Where is my order ORD-102?";
+    : "Where is my order ORD-102? Please check its exact status.";
 
-// 3. Start Parent Agent Span (OpenInference: AGENT)
+Console.WriteLine($"[User] {userPrompt}\n");
+
 using (Activity? agentSpan = activitySource.StartActivity("AgentRun"))
 {
     agentSpan?.SetTag("openinference.span.kind", "AGENT");
@@ -57,57 +74,55 @@ using (Activity? agentSpan = activitySource.StartActivity("AgentRun"))
 
     if (!string.IsNullOrWhiteSpace(projectEndpoint))
     {
+        // Live Microsoft Foundry mode (passwordless via DefaultAzureCredential)
+        Console.WriteLine($"[Foundry] Connecting to {projectEndpoint} (deployment: {modelDeployment}) via DefaultAzureCredential...");
+
         var credential = new DefaultAzureCredential();
-        var projectClient = new AIProjectClient(new Uri(projectEndpoint), credential);
-        Console.WriteLine($"[Foundry] AIProjectClient initialized for {projectEndpoint} ({modelDeployment}).");
+        IChatClient innerClient = new AzureOpenAIClient(new Uri(projectEndpoint), credential)
+            .GetChatClient(modelDeployment)
+            .AsIChatClient();
+
+        IChatClient agentClient = new ChatClientBuilder(innerClient)
+            .UseFunctionInvocation()
+            .Build();
+
+        var messages = new List<ChatMessage>
+        {
+            new(ChatRole.System, "You are a helpful PRONATIVE order assistant. Always call GetOrderStatus when asked about an order ID."),
+            new(ChatRole.User, userPrompt)
+        };
+
+        var options = new ChatOptions
+        {
+            Tools = [getOrderStatusTool]
+        };
+
+        using Activity? llmSpan = activitySource.StartActivity("LLM.FoundryChat");
+        llmSpan?.SetTag("openinference.span.kind", "LLM");
+        llmSpan?.SetTag("llm.model_name", modelDeployment);
+        llmSpan?.SetTag("input.value", userPrompt);
+
+        ChatResponse response = await agentClient.GetResponseAsync(messages, options);
+        string replyText = response.Text ?? "(empty response)";
+
+        llmSpan?.SetTag("output.value", replyText);
+        agentSpan?.SetTag("output.value", replyText);
+
+        Console.WriteLine($"\n[Live Foundry Agent Response] -> {replyText}\n");
     }
     else
     {
         Console.WriteLine("[Info] AZURE_AI_PROJECT_ENDPOINT not set -> running local tool-calling simulation.\n");
+
+        var toolArgs = new AIFunctionArguments(new Dictionary<string, object?> { ["orderId"] = "ORD-102" });
+        object? toolResult = await getOrderStatusTool.InvokeAsync(toolArgs);
+        string fallbackAnswer = "Order ORD-102 (AI Onboarding Kit) is currently 'Shipped' and expected to arrive tomorrow.";
+
+        agentSpan?.SetTag("output.value", fallbackAnswer);
+        Console.WriteLine($"[Grounded Agent Response] -> {fallbackAnswer}\n");
     }
-
-    // Child Span 1: LLM decides to call GetOrderStatus (OpenInference: LLM)
-    using (Activity? planSpan = activitySource.StartActivity("LLM.Plan"))
-    {
-        planSpan?.SetTag("openinference.span.kind", "LLM");
-        planSpan?.SetTag("llm.model_name", modelDeployment);
-        planSpan?.SetTag("input.value", userPrompt);
-        planSpan?.SetTag("output.value", "tool_call: GetOrderStatus(orderId='ORD-102')");
-    }
-
-    // Child Span 2: Execute C# Tool (OpenInference: TOOL)
-    object? toolResult;
-    using (Activity? toolSpan = activitySource.StartActivity("Tool.GetOrderStatus"))
-    {
-        toolSpan?.SetTag("openinference.span.kind", "TOOL");
-        toolSpan?.SetTag("tool.name", getOrderStatusTool.Name);
-        toolSpan?.SetTag("input.value", "{\"orderId\":\"ORD-102\"}");
-
-        var toolArgs = new AIFunctionArguments(new Dictionary<string, object?>
-        {
-            ["orderId"] = "ORD-102"
-        });
-        toolResult = await getOrderStatusTool.InvokeAsync(toolArgs);
-
-        toolSpan?.SetTag("output.value", toolResult?.ToString());
-        Console.WriteLine($"[C# Tool Output] -> {toolResult}");
-    }
-
-    // Child Span 3: LLM synthesizes final grounded answer (OpenInference: LLM)
-    string finalAnswer = "Order ORD-102 (AI Onboarding Kit) is currently 'Shipped' and expected to arrive tomorrow.";
-    using (Activity? replySpan = activitySource.StartActivity("LLM.Synthesize"))
-    {
-        replySpan?.SetTag("openinference.span.kind", "LLM");
-        replySpan?.SetTag("llm.model_name", modelDeployment);
-        replySpan?.SetTag("input.value", toolResult?.ToString());
-        replySpan?.SetTag("output.value", finalAnswer);
-    }
-
-    agentSpan?.SetTag("output.value", finalAnswer);
-    Console.WriteLine($"[Grounded Agent Response] -> {finalAnswer}\n");
 }
 
-// Flush spans before exit
 tracerProvider.ForceFlush();
 
 public static class OrderTools
@@ -119,9 +134,7 @@ public static class OrderTools
         ["ORD-103"] = new { orderId = "ORD-103", item = "USB-C Dock", status = "Processing", eta = "Ships in 2 days" }
     };
 
-    [Description("Looks up the current shipping status and ETA for a customer order ID (for example, ORD-102).")]
-    public static string GetOrderStatus(
-        [Description("The order identifier, such as ORD-101 or ORD-102.")] string orderId)
+    public static string GetOrderStatus(string orderId)
     {
         if (Orders.TryGetValue(orderId.Trim(), out var order))
         {
